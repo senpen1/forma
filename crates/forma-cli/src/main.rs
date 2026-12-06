@@ -405,6 +405,8 @@ fn main() {
             }
         },
     };
+    // UTF-8 BOM from PowerShell 5.1 pipes / Out-File / Notepad (file and stdin alike)
+    let src = forma_lang::strip_bom(&src).to_string();
 
     let mut scene = Scene::new();
     scene.strict_manifold = strict;

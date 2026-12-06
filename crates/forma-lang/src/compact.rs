@@ -315,6 +315,7 @@ fn is_prim_kw(tok: &str) -> bool {
 }
 
 pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
+    let src = crate::strip_bom(src);
     let mut stmts = 0usize;
     for (li, raw_line) in src.lines().enumerate() {
         let line = li + 1;
