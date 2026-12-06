@@ -2171,3 +2171,169 @@ pub(crate) fn export_mesh_with_name(
         }
     }
 }
+
+// ------------------------------------------------------------------ studio: COLOR_0 vertex masks
+/// Dihedral-angle vertex masks for engines (UE material masks), written as `COLOR_0` (`VEC4` float, `[0,1]`):
+/// - `R` convex curvature: 0 flat .. 1 sharp convex edge (edge wear / highlight)
+/// - `G` concave cavity: 1 open/flat .. 0 sharp concave corner (contact AO / dirt)
+/// - `B` hard-edge / outline strength: 0 below 30 deg dihedral, 1 at 60 deg and above, 1 on open boundaries
+/// - `A` 1
+/// Post-pass over finished GLB bytes, so it applies to the single-mesh and the multi-part scene writer alike.
+/// Positions are welded per primitive (hard-edge splits share one corner) before adjacency is built.
+pub fn add_vertex_masks_glb(glb: &[u8]) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    let rd = |o: usize| -> Result<u32, String> {
+        glb.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| "truncated GLB".to_string())
+    };
+    if glb.len() < 20 || rd(0)? != 0x46546C67 {
+        return Err("not a GLB".into());
+    }
+    let jlen = rd(12)? as usize;
+    let mut json: serde_json::Value =
+        serde_json::from_slice(glb.get(20..20 + jlen).ok_or("truncated JSON chunk")?).map_err(|e| e.to_string())?;
+    let bstart = 20 + jlen;
+    let mut bin: Vec<u8> = if glb.len() >= bstart + 8 {
+        let blen = rd(bstart)? as usize;
+        glb.get(bstart + 8..bstart + 8 + blen).ok_or("truncated BIN chunk")?.to_vec()
+    } else {
+        Vec::new()
+    };
+    let acc_bytes = |json: &serde_json::Value, bin: &[u8], ai: usize| -> Result<(Vec<u8>, usize, u64, usize), String> {
+        let a = &json["accessors"][ai];
+        let bv = &json["bufferViews"][a["bufferView"].as_u64().ok_or("accessor without bufferView")? as usize];
+        let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
+        let count = a["count"].as_u64().unwrap_or(0) as usize;
+        let ct = a["componentType"].as_u64().unwrap_or(0);
+        let stride = bv["byteStride"].as_u64().unwrap_or(0) as usize;
+        Ok((bin.get(off..(off + len).min(bin.len())).ok_or("accessor out of range")?.to_vec(), count, ct, stride))
+    };
+    let n_meshes = json["meshes"].as_array().map(|a| a.len()).unwrap_or(0);
+    for mi in 0..n_meshes {
+        let n_prims = json["meshes"][mi]["primitives"].as_array().map(|a| a.len()).unwrap_or(0);
+        for pi in 0..n_prims {
+            let prim = json["meshes"][mi]["primitives"][pi].clone();
+            if prim["mode"].as_u64().unwrap_or(4) != 4 {
+                continue;
+            }
+            let Some(pa) = prim["attributes"]["POSITION"].as_u64() else { continue };
+            let (pb, nv, _, pstride) = acc_bytes(&json, &bin, pa as usize)?;
+            let ps = if pstride == 0 { 12 } else { pstride };
+            let pos: Vec<[f64; 3]> = (0..nv)
+                .map(|i| {
+                    let f = |k: usize| f32::from_le_bytes([pb[i * ps + k * 4], pb[i * ps + k * 4 + 1], pb[i * ps + k * 4 + 2], pb[i * ps + k * 4 + 3]]) as f64;
+                    [f(0), f(1), f(2)]
+                })
+                .collect();
+            let idx: Vec<usize> = if let Some(ia) = prim["indices"].as_u64() {
+                let (ib, ni, ct, _) = acc_bytes(&json, &bin, ia as usize)?;
+                match ct {
+                    5121 => ib[..ni].iter().map(|&b| b as usize).collect(),
+                    5123 => (0..ni).map(|i| u16::from_le_bytes([ib[2 * i], ib[2 * i + 1]]) as usize).collect(),
+                    _ => (0..ni).map(|i| u32::from_le_bytes([ib[4 * i], ib[4 * i + 1], ib[4 * i + 2], ib[4 * i + 3]]) as usize).collect(),
+                }
+            } else {
+                (0..nv).collect()
+            };
+            // weld by quantised position (scale-relative epsilon)
+            let mut lo = [f64::MAX; 3];
+            let mut hi = [f64::MIN; 3];
+            for p in &pos {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt().max(1e-9);
+            let q = 1e-6 * diag;
+            let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+            let wid: Vec<usize> = pos
+                .iter()
+                .map(|p| {
+                    let key = ((p[0] / q).round() as i64, (p[1] / q).round() as i64, (p[2] / q).round() as i64);
+                    let n = weld.len();
+                    *weld.entry(key).or_insert(n)
+                })
+                .collect();
+            let nt = idx.len() / 3;
+            let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            let mut fnrm = vec![[0.0f64; 3]; nt];
+            let mut fcen = vec![[0.0f64; 3]; nt];
+            let mut edges: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+            for t in 0..nt {
+                let (a, b, c) = (pos[idx[3 * t]], pos[idx[3 * t + 1]], pos[idx[3 * t + 2]]);
+                let (u, v) = (sub(b, a), sub(c, a));
+                let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if l > 1e-18 {
+                    fnrm[t] = [n[0] / l, n[1] / l, n[2] / l];
+                }
+                fcen[t] = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+                for k in 0..3 {
+                    let (x, y) = (wid[idx[3 * t + k]], wid[idx[3 * t + (k + 1) % 3]]);
+                    if x != y {
+                        edges.entry((x.min(y), x.max(y))).or_default().push(t);
+                    }
+                }
+            }
+            let ramp = |x: f64, a: f64, b: f64| ((x - a) / (b - a)).clamp(0.0, 1.0);
+            let nw = weld.len();
+            let (mut cvx, mut ccv, mut hard) = (vec![0.0f64; nw], vec![0.0f64; nw], vec![0.0f64; nw]);
+            for (&(x, y), ts) in &edges {
+                let (r, g, b) = if ts.len() == 2 {
+                    let (n1, n2) = (fnrm[ts[0]], fnrm[ts[1]]);
+                    let ang = (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]).clamp(-1.0, 1.0).acos().to_degrees();
+                    let d = sub(fcen[ts[1]], fcen[ts[0]]);
+                    let convex = n1[0] * d[0] + n1[1] * d[1] + n1[2] * d[2] < 0.0;
+                    let s = ramp(ang, 10.0, 90.0);
+                    (if convex { s } else { 0.0 }, if convex { 0.0 } else { s }, ramp(ang, 30.0, 60.0))
+                } else {
+                    (0.0, 0.0, 1.0) // open boundary / non-manifold edge: outline only
+                };
+                for w in [x, y] {
+                    cvx[w] = cvx[w].max(r);
+                    ccv[w] = ccv[w].max(g);
+                    hard[w] = hard[w].max(b);
+                }
+            }
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let off = bin.len();
+            for i in 0..nv {
+                let w = wid[i];
+                for v in [cvx[w], 1.0 - ccv[w], hard[w], 1.0] {
+                    bin.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+            }
+            let bvs = json["bufferViews"].as_array_mut().ok_or("no bufferViews")?;
+            bvs.push(serde_json::json!({"buffer": 0, "byteOffset": off, "byteLength": nv * 16, "target": 34962}));
+            let bvi = bvs.len() - 1;
+            let accs = json["accessors"].as_array_mut().ok_or("no accessors")?;
+            accs.push(serde_json::json!({"bufferView": bvi, "componentType": 5126, "count": nv, "type": "VEC4",
+                                         "min": [0.0, 0.0, 0.0, 1.0], "max": [1.0, 1.0, 1.0, 1.0]}));
+            let ai = accs.len() - 1;
+            json["meshes"][mi]["primitives"][pi]["attributes"]["COLOR_0"] = serde_json::json!(ai);
+        }
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    json["buffers"][0]["byteLength"] = serde_json::json!(bin.len());
+    let mut jb = serde_json::to_vec(&json).map_err(|e| e.to_string())?;
+    while jb.len() % 4 != 0 {
+        jb.push(b' ');
+    }
+    let total = 12 + 8 + jb.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&0x46546C67u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    out.extend_from_slice(&jb);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E4942u32.to_le_bytes());
+    out.extend_from_slice(&bin);
+    Ok(out)
+}

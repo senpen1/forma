@@ -43,6 +43,10 @@ fn print_help() {
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
+           --vertex-masks        Add COLOR_0 masks to .glb (R convex, G cavity 1=open, B hard edge, A 1)\n\
+           --weighted-normals    Area-weighted normals, smooth angle 45 deg on every part\n\
+           --auto-bevel MM       1-segment bevel on edges > 55 deg per part (failed parts roll back)\n\
+           --auto-finish         = --weighted-normals --auto-bevel 2 --vertex-masks\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --json                Emit machine-readable JSON observation to stdout\n\
          \n\
@@ -253,6 +257,10 @@ fn main() {
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
     let mut in_file: Option<String> = None;
+    // studio finishing (all default OFF: output stays byte-identical without them)
+    let mut vertex_masks = false;
+    let mut weighted_normals = false;
+    let mut auto_bevel_mm: Option<f64> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -364,6 +372,31 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            "--vertex-masks" => {
+                vertex_masks = true;
+                i += 1;
+            }
+            "--weighted-normals" => {
+                weighted_normals = true;
+                i += 1;
+            }
+            "--auto-finish" => {
+                weighted_normals = true;
+                vertex_masks = true;
+                auto_bevel_mm.get_or_insert(2.0);
+                i += 1;
+            }
+            "--auto-bevel" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --auto-bevel requires a width in mm");
+                    process::exit(2);
+                }
+                auto_bevel_mm = Some(args[i + 1].parse().ok().filter(|w: &f64| *w > 0.0).unwrap_or_else(|| {
+                    eprintln!("ERR: invalid --auto-bevel '{}': expected a positive width in mm", args[i + 1]);
+                    process::exit(2);
+                }));
+                i += 2;
+            }
             arg if arg.starts_with('-') && arg != "-" => {
                 eprintln!("ERR: unknown flag '{arg}'. Run `forma --help`.");
                 process::exit(2);
@@ -418,6 +451,9 @@ fn main() {
 
     match eval_script(&mut scene, dialect, &src) {
         Ok(obs) => {
+            if weighted_normals || auto_bevel_mm.is_some() {
+                finish_parts(&mut scene, weighted_normals, auto_bevel_mm);
+            }
             let total_objs = scene.part_names().len() + scene.total_instance_count();
             let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
             if !export_scene && wrote_any && total_objs > 1 {
@@ -441,6 +477,11 @@ fn main() {
                     }
                 } else if let Err(e) = scene.export(out, None) {
                     fail_output(format!("export failed: {e}"));
+                }
+                if vertex_masks {
+                    if let Err(e) = apply_vertex_masks(out) {
+                        fail_output(format!("vertex masks failed: {e}"));
+                    }
                 }
             }
             if let Some(ref png) = render_path {
@@ -526,4 +567,78 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+
+/// Studio finishing pass over every part, after evaluation and before export.
+/// Weighted normals: `weighted_normals = true`, `smooth_angle_deg = 45`.
+/// Auto bevel: 1-segment chamfer on edges sharper than 55 deg. A part whose bevel errors, or whose
+/// bevelled mesh breaks the scene invariants (`--strict`), keeps its original mesh and is reported.
+fn finish_parts(scene: &mut Scene, weighted: bool, bevel_mm: Option<f64>) {
+    use forma_core::selector::EdgeSelector;
+    let width = bevel_mm.map(|mm| mm * 1e-3 / scene.unit.meters_per_unit());
+    let (mut applied, mut skipped): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut no_sharp = 0usize; // parts with no edge above 55 deg: nothing to bevel, unchanged
+    for (i, name) in scene.part_names().iter().enumerate() {
+        let Ok(orig) = scene.get_part(name).map(|m| m.as_ref().clone()) else { continue };
+        let mut cand = orig.clone();
+        let mut bevelled = false;
+        if let Some(w) = width {
+            match forma_core::ops::bevel_edges_with_warning(&orig, &EdgeSelector::Sharp { min_deg: 55.0 }, w, 1, 90_000 + i as u32) {
+                Ok((m, _)) => {
+                    cand = m;
+                    bevelled = true;
+                }
+                Err(e) if e.contains("matched 0 edges") => no_sharp += 1,
+                Err(e) => skipped.push(format!("{name} (bevel: {e})")),
+            }
+        }
+        if weighted {
+            cand.weighted_normals = true;
+            cand.smooth_angle_deg = Some(45.0);
+        }
+        match scene.set_part(name.clone(), cand) {
+            Ok(_) => {
+                if bevelled {
+                    applied.push(name.clone());
+                }
+            }
+            Err(e) => {
+                let mut back = orig;
+                if weighted {
+                    back.weighted_normals = true;
+                    back.smooth_angle_deg = Some(45.0);
+                }
+                let _ = scene.set_part(name.clone(), back);
+                skipped.push(format!("{name} (rolled back: {e})"));
+            }
+        }
+    }
+    if let Some(mm) = bevel_mm {
+        eprintln!(
+            "FINISH auto-bevel {mm}mm sharp>55deg: applied={} no_sharp_edges={no_sharp} skipped={}",
+            applied.len(),
+            skipped.len()
+        );
+        for s in &skipped {
+            eprintln!("WARN: auto-bevel skipped part {s}");
+        }
+    }
+    if weighted {
+        eprintln!("FINISH weighted-normals: smooth_angle=45deg on {} parts", scene.part_names().len());
+    }
+}
+
+/// Rewrite a written `.glb` with `COLOR_0` dihedral masks (R convex, G cavity, B hard edge, A 1).
+fn apply_vertex_masks(out: &std::path::Path) -> Result<(), String> {
+    let is_glb = out.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("glb")).unwrap_or(false);
+    if !is_glb {
+        eprintln!("WARN: --vertex-masks applies to .glb output only; '{}' left unchanged", out.display());
+        return Ok(());
+    }
+    let bytes = std::fs::read(out).map_err(|e| e.to_string())?;
+    let masked = forma_core::export::add_vertex_masks_glb(&bytes)?;
+    std::fs::write(out, masked).map_err(|e| e.to_string())?;
+    eprintln!("FINISH vertex-masks: COLOR_0 written to {}", out.display());
+    Ok(())
 }
