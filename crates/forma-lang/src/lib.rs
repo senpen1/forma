@@ -28,6 +28,12 @@ impl Dialect {
     }
 }
 
+/// Drop a leading UTF-8 byte-order mark (U+FEFF). Windows tools (PowerShell 5.1 pipes, Notepad,
+/// `Out-File`) prepend one; without this the lexer rejects line 1 with "unexpected character".
+pub fn strip_bom(src: &str) -> &str {
+    src.strip_prefix('\u{feff}').unwrap_or(src)
+}
+
 /// Evaluate a script in the chosen dialect against a Scene, returning a compact Observation.
 /// On any error, the Scene is automatically rolled back to its pre-eval state (transactional!).
 pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Observation, String> {
@@ -50,6 +56,7 @@ pub fn eval_script_with_unit(
     }
     scene.take_notes();
     scene.take_warnings();
+    let src = strip_bom(src);
     let res = match dialect {
         Dialect::Pipe => pipeline::eval_pipe(scene, src),
         Dialect::Compact => compact::eval_compact(scene, src),

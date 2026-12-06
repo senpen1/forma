@@ -2490,7 +2490,7 @@ impl<'a> Parser<'a> {
 }
 
 pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
-    let toks = tokenize(src)?;
+    let toks = tokenize(crate::strip_bom(src))?;
     let mut vars = HashMap::new();
     for (k, &v) in scene.scalars() {
         vars.insert(k.clone(), Val::Num(v));
